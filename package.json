@@ -1,0 +1,14 @@
+{
+  "name": "dsh-heartflow",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "心流：没有人给下一条指令时，模型自己决定这一拍做什么；宿主只负责执行与回执。",
+  "license": "MIT",
+  "exports": {
+    "./world/entry": "./src/world/entry.mjs",
+    "./world/ledger": "./src/world/ledger.mjs",
+    "./world/pool": "./src/world/pool.mjs",
+    "./flow/decide": "./src/flow/decide.mjs"
+  }
+}

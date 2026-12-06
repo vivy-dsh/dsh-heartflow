@@ -1,0 +1,53 @@
+# dsh-heartflow（心流）
+
+> 没有人给出下一条指令时，她仍有机会自己度过这一刻。
+
+**当前状态：只到「纯函数」阶段。** 这个插件**还没有 `index.js`、没有 `cordis.patch.yml`、
+没有 `dsh` 字段**，所以它不会被 `npm run setup` 注册进 profile，也不会在宿主里跑起来。
+这是刻意的：先把不依赖宿主的逻辑写对、测透，再接时钟与分发。
+
+设计正家在根仓的 [`docs/heartflow/design.md`](../../docs/heartflow/design.md)，
+决策清单在同目录 `README.md`。本文件只说「这个包里现在有什么」。
+
+## 现在有什么
+
+| 模块 | 做什么 | 不做什么 |
+| --- | --- | --- |
+| [`src/world/entry.mjs`](src/world/entry.mjs) | 一条事实 → 一条合法世界条目（`kind` / `result` / `at` / `who` / `atMe`） | 不存、不渲染 |
+| [`src/world/ledger.mjs`](src/world/ledger.mjs) | `acts.jsonl` 的尾部读、按 `id` 去重追加 | 不做「不重复执行」——那在调用方 |
+| [`src/world/pool.mjs`](src/world/pool.mjs) | 世界池的追加 / TTL / 渲染（带预算） | 不做决策 |
+| [`src/flow/decide.mjs`](src/flow/decide.mjs) | `parseDecisionReply`：一段文字 → 一个选择或一个明确的失败原因 | **不从自由文本猜动作** |
+
+四个模块都是零第三方依赖、零网络、`fs` 与时钟可注入。
+
+## 三条不该被简化掉的规矩
+
+1. **失败不伪装成 `idle`。** `idle` 是「我选择安静地过这一刻」，解析失败是「没有决定」。
+   混成一种，统计上会看到「她很爱休息」，实际是她根本没被听到。
+2. **`result: unknown` 必须保留。** 「发了不知道成不成」和「没发」是两件事。
+3. **渠道名是开放字符串。** `source` / `channel` / `who.platform` 都不加枚举——
+   加一个枚举就会把下一个渠道挡在门外。判例是 surfcore
+   `kernel/conversation/index.js:11`「铁律：本文件不认识任何渠道名」。
+
+## 测试
+
+测试在**根仓**的 `tests/heartflow-*.test.mjs`（沿用 `dsh-daily` 的判例：插件自己没有
+`tests/` 时，测试放根仓才能进 `npm test`）。
+
+```sh
+node --test tests/heartflow-*.test.mjs   # 69 个用例
+npm test                                 # 全量
+```
+
+## 还没有的东西
+
+- `index.js` 装配、`cordis.patch.yml`、`dsh` 字段 —— 接线批次才加
+- 时钟与退避（§2.1 的参数表全部是设计值，一条都没经过真实运行）
+- `free_turn` 投递、主会话解析、`state.json`
+- `turn-guard` / `conversation` / `purpose` 的数据结构 —— 没有消费者之前不搬
+- 真实模型的 JSON 合法率 —— `GenerateOptions` 没有 `jsonSchema` 通道，这仍是未测量项
+
+## 许可
+
+本仓代码 MIT（见 [`LICENSE`](LICENSE)）。上游来源与已核实的快照事实见
+[`PROVENANCE.md`](PROVENANCE.md)——**本仓目前没有复制任何上游源码行**。
