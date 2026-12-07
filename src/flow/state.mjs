@@ -1,0 +1,125 @@
+/**
+ * 一拍的状态：今天问了几次、连续休息几次、上一次选了什么时候。
+ *
+ * 为什麼要有 `state.json` 而不是把 `idle` 写进会话：`idle` 不是对话（D8）。若把
+ * 「我休息了」也记进会话，压缩时会被当成内容，日志也会被它灌满——而它恰恰是**没有发生任何事**。
+ * 所以真实的选择进会话，跳过与休息进这里。
+ *
+ * 这个模块只做算术和形状，不碰定时器、不碰模型。
+ *
+ * @module dsh-heartflow/flow/state
+ */
+
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+
+/** 初始状态。所有字段都在这里出现一次，读旧版本时缺的字段会被它补齐。 */
+export const INITIAL_STATE = Object.freeze({
+  version: 1,
+  /** 本地日键；跨天时计数归零。 */
+  day: '',
+  /** 今日已决策次数（只计真的问了模型）。 */
+  decisionsToday: 0,
+  /** 今日 `idle` 次数（只用于观察，不参与退避）。 */
+  idleToday: 0,
+  /** 连续 `idle` 次数——退避只看这个。 */
+  consecutiveIdle: 0,
+  /** 上一次决策的时刻；0 = 还没决定过。 */
+  lastDecisionAt: 0,
+  /** 最近一次选择，便于面板显示。 */
+  lastChoice: null,
+  /** 跳过原因计数（`busy` / `quiet-hours` / `daily-cap` / `interval` / `paused`）。 */
+  skips: {},
+  /** `failed` 次数（解析失败/超时）。**不计入 consecutiveIdle**：那不是她的决定。 */
+  failures: 0,
+})
+
+/**
+ * 这一拍结束后新状态。纯函数，便于单测。
+ *
+ * 三种结局的语义差别是这个函数的全部意义：
+ * - `idle`：她的决定 → `consecutiveIdle + 1`，退避可能进档；
+ * - `acted` / `free_turn`：她的决定 → 重置退避；
+ * - `failed`：**不是决定** → 不动 `consecutiveIdle`（否则一次网络故障就让她降频）。
+ *
+ * @param {object} state 旧状态。
+ * @param {{outcome: string, at: number, choice?: string|null, day?: string}} tick 本拍结果。
+ * @returns {object} 新状态（不修改入参）。
+ */
+export function applyTick(state = INITIAL_STATE, { outcome, at, choice = null, day } = {}) {
+  const base = { ...INITIAL_STATE, ...state }
+  const today = typeof day === 'string' && day !== '' ? day : base.day
+  const rolled = today !== '' && today !== base.day
+  const next = {
+    ...base,
+    day: today,
+    decisionsToday: rolled ? 0 : base.decisionsToday,
+    idleToday: rolled ? 0 : base.idleToday,
+    consecutiveIdle: rolled ? 0 : base.consecutiveIdle,
+    skips: rolled ? {} : { ...base.skips },
+  }
+  if (outcome === 'skip') {
+    /* 跳过不花 token，也不进计数；只记原因便于观察。 */
+    const reason = typeof choice === 'string' && choice !== '' ? choice : 'unknown'
+    next.skips = { ...next.skips, [reason]: (next.skips[reason] ?? 0) + 1 }
+    return next
+  }
+  if (outcome === 'failed') {
+    /* 失败不计入连续 idle，也不重置退避——它两边都不算。 */
+    next.failures = base.failures + 1
+    next.lastDecisionAt = at
+    return next
+  }
+  next.decisionsToday = next.decisionsToday + 1
+  next.lastDecisionAt = at
+  next.lastChoice = choice
+  if (outcome === 'idle') {
+    next.idleToday = next.idleToday + 1
+    next.consecutiveIdle = next.consecutiveIdle + 1
+  } else {
+    /* 任何真实动作都让心跳回到最快档。 */
+    next.consecutiveIdle = 0
+  }
+  return next
+}
+
+/** 状态文件路径。 */
+export function statePath(dir) {
+  return join(dir, 'state.json')
+}
+
+/**
+ * 读状态。文件不存在、坏掉、形状不对都返回初始状态——**读路径必须比写路径宽容**，
+ * 否则一个手改坏的 JSON 会让心跳永远起不来。
+ *
+ * @param {string} dir `$DSH_HOME/heartflow/`。
+ * @param {object} [fs] 可注入。
+ * @returns {object}
+ */
+export function readState(dir, fs = { existsSync, readFileSync }) {
+  const file = statePath(dir)
+  try {
+    if (!fs.existsSync(file)) return { ...INITIAL_STATE }
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return { ...INITIAL_STATE }
+    return { ...INITIAL_STATE, ...parsed }
+  } catch {
+    return { ...INITIAL_STATE }
+  }
+}
+
+/**
+ * 写状态：先写临时文件再 rename，避免崩溃留下半截 JSON。
+ *
+ * @param {string} dir `$DSH_HOME/heartflow/`。
+ * @param {object} state 新状态。
+ * @param {object} [fs] 可注入。
+ * @returns {void}
+ */
+export function writeState(dir, state, fs = { mkdirSync, writeFileSync, renameSync }) {
+  const file = statePath(dir)
+  const temp = `${file}.tmp`
+  fs.mkdirSync(dirname(file), { recursive: true })
+  fs.writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`)
+  fs.renameSync(temp, file)
+}

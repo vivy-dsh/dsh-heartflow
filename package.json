@@ -1,14 +1,25 @@
 {
   "name": "dsh-heartflow",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "心流：没有人给下一条指令时，模型自己决定这一拍做什么；宿主只负责执行与回执。",
+  "description": "心流：没有人给下一条指令时，她自己度过这一刻。独立心跳，不走 Ticket。",
   "license": "MIT",
+  "main": "./index.js",
   "exports": {
+    ".": "./index.js",
     "./world/entry": "./src/world/entry.mjs",
     "./world/ledger": "./src/world/ledger.mjs",
     "./world/pool": "./src/world/pool.mjs",
-    "./flow/decide": "./src/flow/decide.mjs"
+    "./flow/gate": "./src/flow/gate.mjs",
+    "./flow/prompt": "./src/flow/prompt.mjs",
+    "./flow/decide": "./src/flow/decide.mjs",
+    "./flow/measure": "./src/flow/measure.mjs",
+    "./flow/state": "./src/flow/state.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
   }
 }

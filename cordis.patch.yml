@@ -1,0 +1,29 @@
+# cordis.patch.yml — bundle overlay for dsh-heartflow.
+#
+# 心跳：没有人给下一条指令时，她自己度过这一刻。
+#
+# **默认关闭。** 装上不等于会跳——`enabled: false` 时连定时器都不建（design D13）。
+# 打开前请先读 `docs/heartflow/design.md` §2 与 `measurement.md`：一拍会花一次模型调用，
+# 按实测约 108 输出 token、p50 2s。
+- insert:
+    - id: heartflow
+      name: dsh-heartflow
+      config:
+        enabled: false
+        # 安静时段（跨午夜成立）。继承 purpose-engine 的实战值。
+        # quietStart: '23:30'
+        # quietEnd: '08:30'
+        # 退避：连续 N 次 idle 进一档（60s → 2m → 5m → 15m 封顶）。
+        # 心跳停太久就不是活着，所以有封顶，不设「一小时一次」。
+        # backoffAfter: 3
+        # 一天最多问几次（计决策，不含跳过）。96 ≈ 每 15 分钟一次跑满一天。
+        # maxDecisionsPerDay: 96
+        # 决策预算。**不要低于 512**：实测 256 档 15 次里有 1 次根本吐不出正文
+        # （思考块吃光预算，而 stop_reason 仍报 end_turn）。见 measurement.md §3。
+        # maxTokens: 1024
+        # 题面预算（字符）。
+        # textBudget: 1600
+        # 单次决策超时。
+        # decisionTimeoutMs: 60000
+        # 世界池 TTL：一条观察多久不再可信。
+        # worldTtlMs: 180000
