@@ -16,9 +16,11 @@
 | [`src/world/entry.mjs`](src/world/entry.mjs) | 一条事实 → 一条合法世界条目（`kind` / `result` / `at` / `who` / `atMe`） | 不存、不渲染 |
 | [`src/world/ledger.mjs`](src/world/ledger.mjs) | `acts.jsonl` 的尾部读、按 `id` 去重追加 | 不做「不重复执行」——那在调用方 |
 | [`src/world/pool.mjs`](src/world/pool.mjs) | 世界池的追加 / TTL / 渲染（带预算） | 不做决策 |
+| [`src/flow/prompt.mjs`](src/flow/prompt.mjs) | 题面措辞与预算：世界快照原样透传、候选表必含退路、超预算先砍历史 | 不注入人格（persona 走 `system`） |
 | [`src/flow/decide.mjs`](src/flow/decide.mjs) | `parseDecisionReply`：一段文字 → 一个选择或一个明确的失败原因 | **不从自由文本猜动作** |
+| [`src/flow/measure.mjs`](src/flow/measure.mjs) | 合法率分类、选择分布、阈值判定 | 不发请求（纯函数） |
 
-四个模块都是零第三方依赖、零网络、`fs` 与时钟可注入。
+六个模块都是零第三方依赖、零网络、`fs` 与时钟可注入。
 
 ## 三条不该被简化掉的规矩
 
@@ -35,8 +37,14 @@
 `tests/` 时，测试放根仓才能进 `npm test`）。
 
 ```sh
-node --test tests/heartflow-*.test.mjs   # 69 个用例
+node --test tests/heartflow-*.test.mjs   # 106 个用例
 npm test                                 # 全量
+```
+
+测量（需要真实模型，不进 `npm test`）：
+
+```sh
+node plugins/dsh-heartflow/scripts/measure-decision.mjs --reps 3 --out /tmp/runs.json
 ```
 
 ## 还没有的东西
@@ -45,7 +53,8 @@ npm test                                 # 全量
 - 时钟与退避（§2.1 的参数表全部是设计值，一条都没经过真实运行）
 - `free_turn` 投递、主会话解析、`state.json`
 - `turn-guard` / `conversation` / `purpose` 的数据结构 —— 没有消费者之前不搬
-- 真实模型的 JSON 合法率 —— `GenerateOptions` 没有 `jsonSchema` 通道，这仍是未测量项
+- ~~真实模型的 JSON 合法率~~ —— **已测（2026-12-07）：45/45 合法、p95 3.1s**，见根仓
+  [`docs/heartflow/measurement.md`](../../docs/heartflow/measurement.md)
 
 ## 许可
 
