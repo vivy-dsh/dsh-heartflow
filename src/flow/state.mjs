@@ -28,6 +28,18 @@ export const INITIAL_STATE = Object.freeze({
   lastDecisionAt: 0,
   /** 最近一次选择，便于面板显示。 */
   lastChoice: null,
+  /**
+   * 已经读到频道日志的哪个时刻（`surfchannel` 的 `recvAt`）。0 = 还没读过。
+   *
+   * **游标属于心流，不属于频道。** 频道只回答「`since` 之后到了什么」，
+   * 它自己不记「读到哪」——一旦它记了，就重新变成有状态的组件。
+   *
+   * **不要把它塞进 `applyTick`。** 那个函数回答的是「这一拍的决定是什么」，
+   * 而游标回答的是「我已经读到哪」。两者生命周期不同：跳过的一拍不花 token，
+   * 却可能带来了消息；失败的一拍什么都没决定，但消息确实已经读进来了。
+   * 由 `index.js` 的 `run()` 在取到事实之后显式推进。
+   */
+  lastSeenAt: 0,
   /** 跳过原因计数（`busy` / `quiet-hours` / `daily-cap` / `interval` / `paused`）。 */
   skips: {},
   /** `failed` 次数（解析失败/超时）。**不计入 consecutiveIdle**：那不是她的决定。 */

@@ -22,6 +22,7 @@ import { join } from 'node:path'
 
 import { backoffInterval, gateTick, nextTickAt } from './src/flow/gate.mjs'
 import { createPool } from './src/world/pool.mjs'
+import { recallIntoPool } from './src/world/channel.mjs'
 import { buildDecisionRequest } from './src/flow/prompt.mjs'
 import { classifyRun } from './src/flow/measure.mjs'
 import { INITIAL_STATE, applyTick, readState, writeState } from './src/flow/state.mjs'
@@ -52,6 +53,8 @@ export const DEFAULTS = Object.freeze({
   decisionTimeoutMs: 60_000,
   /** 世界池 TTL。 */
   worldTtlMs: 180_000,
+  /** 单拍最多从频道日志取多少条事实。溢出时剩下的一拍再取，不丢。 */
+  channelLimit: 200,
 })
 
 const now = () => Date.now()
@@ -205,15 +208,27 @@ export function apply(ctx, config = {}) {
     running = true
     const at = now()
     try {
-      const selection = ctx?.get?.('agentDefaultModel')?.currentSelection?.()
-      const agents = ctx?.get?.('agents')
-      const status = agents?.list?.()?.find(agent => agent?.session?.id === selection?.sessionId)?.status
+      /* ── 先把这一拍之内到了什么搬进池子（D5 的消费端） ──────────────────────
+         频道只回答「`lastSeenAt` 之后到了什么」，游标由我们自己推。
+         顺序必须是 **先召回、再渲染**：反过来的话这一拍看不到刚到的消息，
+         要等到下一拍——而下一拍可能在 15 分钟后。 */
+      const recall = recallIntoPool({
+        log: ctx?.get?.('surfchannelLog'), pool, since: state.lastSeenAt, at,
+        limit: settings.channelLimit,
+      })
+      /* 只有真的取到东西才改游标；没取到就保持原值，绝不推成「现在」。 */
+      if (recall.cursor !== state.lastSeenAt) state = { ...state, lastSeenAt: recall.cursor }
+      if (recall.added > 0 || recall.skipped > 0 || recall.more) {
+        log('log', `频道 ${recall.added} 条入池${recall.skipped > 0 ? `（跳过 ${recall.skipped} 条形状不对的）` : ''}${recall.more ? '，还有没取完的' : ''}`)
+      }
+
       const result = await tick({
-        state, at, config: settings, agentStatus: status,
+        state, at, config: settings, agentStatus: hostStatus(ctx),
         world: pool.render({ at }), ask: modelAsk(ctx, settings),
         post: async choice => { await deliver(ctx, choice, pool.render({ at })) },
       })
-      state = result.state
+      /* `tick` 返回的是 `applyTick` 的结果，它不认识游标——这里补回去，别把它丢了。 */
+      state = { ...result.state, lastSeenAt: state.lastSeenAt }
       writeState(dir, state)
       pool.prune({ at })
       log('log', `一拍 ${result.outcome}${result.choice ? `：${result.choice}` : ''}${result.code ? `（${result.code}）` : ''}${result.skip ? `（跳过：${result.skip}）` : ''}`)
@@ -230,6 +245,28 @@ export function apply(ctx, config = {}) {
   schedule(0)
   ctx.on?.('dispose', () => { if (timer !== undefined) clearTimeout(timer) })
   log('log', `心跳已启动（${join(dir, 'world')}）`)
+}
+
+/**
+ * 宿主现在忙不忙。
+ *
+ * **任何一个 agent 在跑就当作忙。** 这比「只看主会话」保守，而保守是对的：心流在别人干活时
+ * 插一脚，最坏情况是和用户回合抢模型配额。少跳几拍没有代价，抢一次就有。
+ *
+ * 注意不要试图从 `agentDefaultModel.currentSelection()` 里取会话——它只返回
+ * `{ provider, model, reasoningEffort? }`（`packages/core/agent-default-model/src/index.ts:67-73`），
+ * 没有 `sessionId`，照着写会得到一个恒为 `undefined` 的状态、让忙闲闸门永远失效。
+ *
+ * @param {object} ctx Cordis 上下文。
+ * @returns {'idle' | 'running' | undefined} 取不到时返回 `undefined`（闸门会当作「不忙」）。
+ */
+export function hostStatus(ctx) {
+  const agents = ctx?.get?.('agents')
+  if (typeof agents?.list !== 'function') return undefined
+  let list
+  try { list = agents.list() ?? [] } catch { return undefined }
+  if (!Array.isArray(list) || list.length === 0) return undefined
+  return list.some(agent => agent?.status === 'running') ? 'running' : 'idle'
 }
 
 /**
