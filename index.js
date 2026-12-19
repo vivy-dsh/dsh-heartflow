@@ -18,11 +18,14 @@
  * @module dsh-heartflow
  */
 
+import { randomUUID } from 'node:crypto'
+import { appendFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { backoffInterval, gateTick, nextTickAt } from './src/flow/gate.mjs'
 import { createPool } from './src/world/pool.mjs'
 import { recallIntoPool } from './src/world/channel.mjs'
+import { ownerPrivateFacts, readOwnerIdentity } from './src/world/owner.mjs'
 import { buildDecisionRequest } from './src/flow/prompt.mjs'
 import { classifyRun } from './src/flow/measure.mjs'
 import { INITIAL_STATE, applyTick, readState, writeState } from './src/flow/state.mjs'
@@ -55,6 +58,8 @@ export const DEFAULTS = Object.freeze({
   worldTtlMs: 180_000,
   /** 单拍最多从频道日志取多少条事实。溢出时剩下的一拍再取，不丢。 */
   channelLimit: 200,
+  /** 主人私聊回调：身份匹配到主人时，把这段私聊投递到 Superagent 主会话。 */
+  ownerWake: true,
 })
 
 const now = () => Date.now()
@@ -180,21 +185,60 @@ export function modelAsk(ctx, config) {
  */
 export function apply(ctx, config = {}) {
   const settings = { ...DEFAULTS, ...config }
+  const home = typeof process.env.DSH_HOME === 'string' ? process.env.DSH_HOME : ''
+  const stateDir = home === '' ? null : join(home, 'heartflow')
+  const pool = stateDir === null ? null : createPool({ dir: join(stateDir, 'world'), ttlMs: settings.worldTtlMs })
+
+  /* 面板（surfchannel 的世界区块）通过这个只读服务看**实际池子渲染出的文本**。
+     即使 disabled 也 provide：面板要能说清「未启用」，而不是假装没有这一块。 */
+  ctx.provide?.('heartflowWorld', {
+    enabled: settings.enabled === true,
+    status() {
+      return {
+        available: pool !== null,
+        enabled: settings.enabled === true,
+        dir: pool === null ? '' : pool.dir,
+        state: stateDir === null ? null : readState(stateDir),
+      }
+    },
+    preview({ at = now(), maxChars } = {}) {
+      if (pool === null || stateDir === null) {
+        return {
+          available: false, enabled: settings.enabled === true, rendered: '', entries: 0, skipped: 0,
+          state: null, reason: 'DSH_HOME 未设置，读不到世界池',
+        }
+      }
+      const listed = pool.list({ at })
+      return {
+        available: true,
+        enabled: settings.enabled === true,
+        rendered: pool.render({ at, ...(Number.isFinite(maxChars) ? { maxChars } : {}) }),
+        entries: listed.entries.length,
+        skipped: listed.skipped.length,
+        state: readState(stateDir),
+        dir: pool.dir,
+        generatedAt: at,
+      }
+    },
+  })
+
   if (settings.enabled !== true) {
     log('log', '未启用（enabled: false），心跳未启动')
     return
   }
-  const home = process.env.DSH_HOME
-  if (typeof home !== 'string' || home === '') {
+  if (stateDir === null || pool === null) {
     log('warn', 'DSH_HOME 未设置，心跳未启动')
     return
   }
-  const dir = join(home, 'heartflow')
-  const pool = createPool({ dir: join(dir, 'world'), ttlMs: settings.worldTtlMs })
 
-  let state = readState(dir)
+  let state = readState(stateDir)
   let timer
   let running = false
+
+  if (settings.ownerWake === true) {
+    const owner = readOwnerIdentity({ home })
+    if (!owner.available) log('warn', `主人私聊回调未接管：${owner.reason}`)
+  }
 
   const schedule = (delayMs) => {
     if (timer !== undefined) clearTimeout(timer)
@@ -207,11 +251,13 @@ export function apply(ctx, config = {}) {
     if (running) return
     running = true
     const at = now()
+    let retrySoon = false
     try {
       /* ── 先把这一拍之内到了什么搬进池子（D5 的消费端） ──────────────────────
          频道只回答「`lastSeenAt` 之后到了什么」，游标由我们自己推。
          顺序必须是 **先召回、再渲染**：反过来的话这一拍看不到刚到的消息，
          要等到下一拍——而下一拍可能在 15 分钟后。 */
+      const previousSeen = state.lastSeenAt
       const recall = recallIntoPool({
         log: ctx?.get?.('surfchannelLog'), pool, since: state.lastSeenAt, at,
         limit: settings.channelLimit,
@@ -222,14 +268,41 @@ export function apply(ctx, config = {}) {
         log('log', `频道 ${recall.added} 条入池${recall.skipped > 0 ? `（跳过 ${recall.skipped} 条形状不对的）` : ''}${recall.more ? '，还有没取完的' : ''}`)
       }
 
-      const result = await tick({
-        state, at, config: settings, agentStatus: hostStatus(ctx),
-        world: pool.render({ at }), ask: modelAsk(ctx, settings),
-        post: async choice => { await deliver(ctx, choice, pool.render({ at })) },
-      })
-      /* `tick` 返回的是 `applyTick` 的结果，它不认识游标——这里补回去，别把它丢了。 */
-      state = { ...result.state, lastSeenAt: state.lastSeenAt }
-      writeState(dir, state)
+      /* 主人私聊回调：身份匹配是配置/对齐事实，不是语义判断；投递失败就把游标停在
+         上一拍，下一拍重取（池子按 id 幂等），不静默吞掉。 */
+      const owner = settings.ownerWake === true ? readOwnerIdentity({ home }) : { available: false }
+      const ownerFacts = owner.available ? ownerPrivateFacts(recall.facts, owner) : []
+      let result
+      if (ownerFacts.length > 0) {
+        const world = pool.render({ at })
+        const delivery = await deliverOwnerPrivate(ctx, ownerFacts, world, owner)
+        if (delivery.ok) {
+          result = { outcome: 'wake', choice: 'owner_private', state: applyTick(state, { outcome: 'wake', at, choice: 'owner_private' }) }
+          result.state = { ...result.state, lastWakeSession: delivery.sessionId }
+          log('log', `主人私聊回调已投递 ${ownerFacts.length} 条 → ${delivery.sessionId}`)
+        } else {
+          result = { outcome: 'failed', code: 'owner-deliver', state: applyTick(state, { outcome: 'failed', at }) }
+          state = { ...result.state, lastSeenAt: previousSeen }
+          retrySoon = true
+          log('warn', `主人私聊回调失败：${delivery.error}（5 秒后重试）`)
+        }
+        appendCallback(stateDir, {
+          kind: 'owner-private', at,
+          ok: delivery.ok === true,
+          count: ownerFacts.length,
+          rooms: [...new Set(ownerFacts.map(fact => String(fact.room ?? '')).filter(Boolean))],
+          sessionId: delivery.sessionId ?? '',
+          error: delivery.error ?? '',
+        })
+      } else {
+        result = await tick({
+          state, at, config: settings, agentStatus: hostStatus(ctx),
+          world: pool.render({ at }), ask: modelAsk(ctx, settings),
+          post: async choice => { await deliver(ctx, choice, pool.render({ at })) },
+        })
+      }
+      state = { ...result.state, lastSeenAt: deliveryFailed(ownerFacts, result) ? previousSeen : state.lastSeenAt }
+      writeState(stateDir, state)
       pool.prune({ at })
       log('log', `一拍 ${result.outcome}${result.choice ? `：${result.choice}` : ''}${result.code ? `（${result.code}）` : ''}${result.skip ? `（跳过：${result.skip}）` : ''}`)
     } catch (error) {
@@ -238,13 +311,74 @@ export function apply(ctx, config = {}) {
       running = false
       /* 与闸门用同一套退避：这里只算「多久以后」，不算「该不该跳」。 */
       const intervalMs = backoffInterval(state.consecutiveIdle, settings)
-      schedule(nextTickAt({ at, intervalMs, quiet: settings }) - now())
+      schedule(retrySoon ? 5000 : nextTickAt({ at, intervalMs, quiet: settings }) - now())
     }
   }
 
   schedule(0)
   ctx.on?.('dispose', () => { if (timer !== undefined) clearTimeout(timer) })
-  log('log', `心跳已启动（${join(dir, 'world')}）`)
+  log('log', `心跳已启动（${join(stateDir, 'world')}）`)
+}
+
+/** 是不是「主人私聊回调失败」留下的 result：失败时游标不能前移。 */
+function deliveryFailed(ownerFacts, result) {
+  return ownerFacts.length > 0 && result?.outcome === 'failed' && result?.code === 'owner-deliver'
+}
+
+/** 一条回调审计；只记元数据，不记正文。 */
+function appendCallback(dir, record) {
+  try {
+    mkdirSync(dir, { recursive: true })
+    appendFileSync(join(dir, 'callbacks.jsonl'), `${JSON.stringify({ ...record, at: new Date(record.at).toISOString() })}\n`)
+  } catch { /* 审计写不进去不影响心跳 */ }
+}
+
+/** 主会话：`orchestrator-` 开头且没有 parentSession。 */
+function findMainAgent(ctx) {
+  const agents = ctx?.get?.('agents')
+  const list = typeof agents?.list === 'function' ? (agents.list() ?? []) : []
+  return list.find(agent => String(agent?.session?.id ?? '').startsWith('orchestrator-') && !agent?.session?.header?.parentSession)
+}
+
+/** 投递到主会话；返回会话 id 供审计。
+ * `agent.send` 接收的是 UserMessage，不是字符串——传字符串会在 session 日志里写成
+ * 非消息对象，下一次 resume 直接报 `agent/inbox/spliced requires message objects`。
+ * source 用 `heartflow`：自主唤醒不是主人说的，也不是 schedule。 */
+async function sendToMain(ctx, body) {
+  const main = findMainAgent(ctx)
+  if (main === undefined) throw new Error('找不到主会话')
+  if (typeof main.send !== 'function') throw new Error('主会话没有 send 接口')
+  const message = {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text: body }],
+    source: { kind: 'heartflow' },
+  }
+  await main.send(message, 'next-turn', true)
+  return String(main.session?.id ?? '')
+}
+
+/**
+ * 主人私聊 → 主会话。**不是模型决定**：身份匹配是配置/对齐事实。
+ * 世界快照照旧原样放在触发正文里（不进 systemPrompt）。
+ */
+async function deliverOwnerPrivate(ctx, facts, world, owner) {
+  try {
+    const display = String(owner?.label ?? '').trim() || String(owner?.name ?? '').trim() || '主人'
+    const body = [
+      '【主人私聊 · 心流回调】',
+      world === '' ? '（世界池此刻为空）' : world,
+      '',
+      '私聊原文（协议事实，未作推断）：',
+      ...facts.map(fact => `- ${String(fact.senderName ?? '').trim() || display}：${String(fact.text ?? '').trim()}${fact.room ? `（${fact.room}）` : ''}`),
+      '',
+      '（这是心流从频道日志里检出的主人私聊，不是主人刚在会话里说的；你可以回应，也可以继续手上的事。）',
+    ].join('\n')
+    const sessionId = await sendToMain(ctx, body)
+    return { ok: true, sessionId, body }
+  } catch (error) {
+    return { ok: false, sessionId: '', body: '', error: String(error?.message ?? error) }
+  }
 }
 
 /**
@@ -280,12 +414,8 @@ export function hostStatus(ctx) {
  * @returns {Promise<void>}
  */
 async function deliver(ctx, choice, world) {
-  const agents = ctx?.get?.('agents')
-  const list = agents?.list?.() ?? []
-  const main = list.find(agent => agent?.session?.id?.startsWith('orchestrator-') && !agent?.session?.header?.parentSession)
-  if (main === undefined) throw new Error('找不到主会话')
   const body = [`【自主醒来 · ${new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}】`, world, '', '（这是你自己醒来的，不是主人在说。）']
     .filter(part => part !== '')
     .join('\n')
-  await main.send?.(body, 'next-turn', true)
+  await sendToMain(ctx, body)
 }

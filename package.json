@@ -11,6 +11,7 @@
     "./world/entry": "./src/world/entry.mjs",
     "./world/ledger": "./src/world/ledger.mjs",
     "./world/pool": "./src/world/pool.mjs",
+    "./world/owner": "./src/world/owner.mjs",
     "./flow/gate": "./src/flow/gate.mjs",
     "./flow/prompt": "./src/flow/prompt.mjs",
     "./flow/decide": "./src/flow/decide.mjs",

@@ -81,11 +81,11 @@ export function entryFromFact(fact) {
  * @param {number} options.since 当前游标。
  * @param {number} options.at 当前时刻。
  * @param {number} [options.limit] 单拍最多取多少条。
- * @returns {{cursor: number, added: number, skipped: number, more: boolean}}
+ * @returns {{cursor: number, added: number, skipped: number, more: boolean, facts: object[]}}
  */
 export function recallIntoPool({ log, pool, since, at, limit = 200 } = {}) {
   const cursor = Number.isFinite(since) && since > 0 ? since : 0;
-  const empty = { cursor, added: 0, skipped: 0, more: false };
+  const empty = { cursor, added: 0, skipped: 0, more: false, facts: [] };
   if (!log || typeof log.factsSince !== 'function') return empty;
 
   let window
@@ -112,5 +112,5 @@ export function recallIntoPool({ log, pool, since, at, limit = 200 } = {}) {
   /* 只推到最后一条真实读到的记录；`Math.max` 保证只增不退。 */
   const lastRecvAt = Number(facts[facts.length - 1]?.recvAt)
   const next = Number.isFinite(lastRecvAt) ? Math.max(cursor, lastRecvAt) : cursor
-  return { cursor: next, added, skipped, more: window?.more === true };
+  return { cursor: next, added, skipped, more: window?.more === true, facts };
 }

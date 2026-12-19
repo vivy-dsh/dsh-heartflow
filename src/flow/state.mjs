@@ -28,6 +28,12 @@ export const INITIAL_STATE = Object.freeze({
   lastDecisionAt: 0,
   /** 最近一次选择，便于面板显示。 */
   lastChoice: null,
+  /** 最近一次「主人私聊回调」的时刻；0 = 还没回调过。心跳用它做面板显示与去重诊断。 */
+  lastWakeAt: 0,
+  /** 今日主人私聊回调次数（不是模型决策，不占 decisionsToday）。 */
+  wakesToday: 0,
+  /** 最近一次回调投递到的主会话 id；空串 = 还没投递过。 */
+  lastWakeSession: '',
   /**
    * 已经读到频道日志的哪个时刻（`surfchannel` 的 `recvAt`）。0 = 还没读过。
    *
@@ -53,6 +59,7 @@ export const INITIAL_STATE = Object.freeze({
  * - `idle`：她的决定 → `consecutiveIdle + 1`，退避可能进档；
  * - `acted` / `free_turn`：她的决定 → 重置退避；
  * - `failed`：**不是决定** → 不动 `consecutiveIdle`（否则一次网络故障就让她降频）。
+ * - `wake`：**主人私聊回调**，不是模型决定 → 不占 `decisionsToday`，但算「做了事」。
  *
  * @param {object} state 旧状态。
  * @param {{outcome: string, at: number, choice?: string|null, day?: string}} tick 本拍结果。
@@ -68,6 +75,7 @@ export function applyTick(state = INITIAL_STATE, { outcome, at, choice = null, d
     decisionsToday: rolled ? 0 : base.decisionsToday,
     idleToday: rolled ? 0 : base.idleToday,
     consecutiveIdle: rolled ? 0 : base.consecutiveIdle,
+    wakesToday: rolled ? 0 : base.wakesToday,
     skips: rolled ? {} : { ...base.skips },
   }
   if (outcome === 'skip') {
@@ -80,6 +88,15 @@ export function applyTick(state = INITIAL_STATE, { outcome, at, choice = null, d
     /* 失败不计入连续 idle，也不重置退避——它两边都不算。 */
     next.failures = base.failures + 1
     next.lastDecisionAt = at
+    return next
+  }
+  if (outcome === 'wake') {
+    /* 主人私聊回调：不是模型决定，所以不占 decisionsToday 与日上限；
+       但它是「真的做了事」，退避要回到最快档，面板也要看得到。 */
+    next.wakesToday = next.wakesToday + 1
+    next.lastWakeAt = at
+    next.lastChoice = 'owner_private'
+    next.consecutiveIdle = 0
     return next
   }
   next.decisionsToday = next.decisionsToday + 1
